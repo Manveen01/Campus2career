@@ -1,23 +1,84 @@
-const nodemailer = require('nodemailer');
-
-// ─── Transporter ──────────────────────────────────────────────────────────────
-const transporter = nodemailer.createTransport({
-  host: process.env.EMAIL_HOST,
-  port: process.env.EMAIL_PORT,
-  secure: false,
-  auth: {
-    user: process.env.EMAIL_USER,
-    pass: process.env.EMAIL_PASS,
-  },
-});
-
-transporter.verify(function (error, success) {
-  if (error) {
-    console.log('Email transporter error:', error);
-  } else {
-    console.log('Email server is ready to send messages');
+const requiredEnv = (name) => {
+  if (!process.env[name]) {
+    throw new Error(`${name} is not configured`);
   }
-});
+  return process.env[name];
+};
+
+const encodeMimeHeader = (value) =>
+  `=?UTF-8?B?${Buffer.from(value, 'utf8').toString('base64')}?=`;
+
+const sendEmail = async ({ to, subject, html }) => {
+  const gmailUser = requiredEnv('GMAIL_USER');
+  const tokenBody = new URLSearchParams({
+    client_id: requiredEnv('GOOGLE_CLIENT_ID'),
+    client_secret: requiredEnv('GOOGLE_CLIENT_SECRET'),
+    refresh_token: requiredEnv('GOOGLE_REFRESH_TOKEN'),
+    grant_type: 'refresh_token',
+  });
+
+  const tokenResponse = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: tokenBody,
+    signal: AbortSignal.timeout(15000),
+  });
+  const tokenResult = await tokenResponse.json();
+
+  if (!tokenResponse.ok) {
+    throw new Error(
+      tokenResult.error_description ||
+      tokenResult.error ||
+      `Google OAuth request failed (${tokenResponse.status})`
+    );
+  }
+
+  if (!tokenResult.access_token) {
+    throw new Error('Google OAuth response did not include an access token');
+  }
+
+  const safeTo = String(to).replace(/[\r\n]/g, ' ').trim();
+  const safeSubject = String(subject).replace(/[\r\n]/g, ' ').trim();
+  if (!safeTo || !safeSubject) {
+    throw new Error('Email recipient and subject are required');
+  }
+
+  const encodedHtml = Buffer.from(html, 'utf8').toString('base64')
+    .match(/.{1,76}/g)
+    .join('\r\n');
+  const mimeMessage = [
+    `From: Campus2Career <${gmailUser}>`,
+    `To: ${safeTo}`,
+    `Subject: ${encodeMimeHeader(safeSubject)}`,
+    'MIME-Version: 1.0',
+    'Content-Type: text/html; charset=UTF-8',
+    'Content-Transfer-Encoding: base64',
+    '',
+    encodedHtml,
+  ].join('\r\n');
+  const raw = Buffer.from(mimeMessage, 'utf8').toString('base64url');
+
+  const response = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${tokenResult.access_token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ raw }),
+    signal: AbortSignal.timeout(15000),
+  });
+  const result = await response.json();
+
+  if (!response.ok) {
+    throw new Error(
+      result.error?.message || `Gmail API request failed (${response.status})`
+    );
+  }
+
+  return result;
+};
 
 // ─── OTP Generator ───────────────────────────────────────────────────────────
 const generateOTP = () => {
@@ -71,14 +132,13 @@ const sendOTPEmail = async (email, name, otp) => {
   `);
 
   try {
-    const info = await transporter.sendMail({
-      from: process.env.EMAIL_FROM,
+    const info = await sendEmail({
       to: email,
       subject: 'Your Campus2Career Login OTP',
       html,
     });
-    console.log('OTP Email sent:', info.messageId);
-    return { success: true, messageId: info.messageId };
+    console.log('OTP Email sent:', info.id);
+    return { success: true, messageId: info.id };
   } catch (error) {
     console.error('Error sending OTP email:', error);
     return { success: false, error: error.message };
@@ -99,8 +159,7 @@ const sendWelcomeEmail = async (email, name, role) => {
   `);
 
   try {
-    await transporter.sendMail({
-      from: process.env.EMAIL_FROM,
+    await sendEmail({
       to: email,
       subject: 'Welcome to Campus2Career! 🎉',
       html,
@@ -131,13 +190,12 @@ const sendNewApplicationEmail = async (companyEmail, companyName, studentName, s
   `);
 
   try {
-    const info = await transporter.sendMail({
-      from: process.env.EMAIL_FROM,
+    const info = await sendEmail({
       to: companyEmail,
       subject: `New Application: ${studentName} applied for "${internshipTitle}"`,
       html,
     });
-    console.log('✅ New-application email sent to company:', info.messageId);
+    console.log('✅ New-application email sent to company:', info.id);
     return { success: true };
   } catch (error) {
     console.error('❌ Error sending new-application email:', error.message);
@@ -202,13 +260,12 @@ const sendApplicationStatusEmail = async (studentEmail, studentName, internshipT
   `);
 
   try {
-    const info = await transporter.sendMail({
-      from: process.env.EMAIL_FROM,
+    const info = await sendEmail({
       to: studentEmail,
       subject: cfg.subject,
       html,
     });
-    console.log('✅ Status-update email sent to student:', info.messageId);
+    console.log('✅ Status-update email sent to student:', info.id);
     return { success: true };
   } catch (error) {
     console.error('❌ Error sending status-update email:', error.message);
